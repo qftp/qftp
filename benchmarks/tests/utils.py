@@ -6,7 +6,13 @@ from pathlib import Path
 import shutil
 
 benchmarks_dir = Path(__file__).resolve().parent.parent
-tools = ["ftp", "http3"]
+tools = ["ftp", "ftps", "http3"]
+_tool_containers = {
+    "ftp": "ftp",
+    "ftps": "ftp",
+    "http3": "http3",
+}
+_containers = list(dict.fromkeys(_tool_containers.values()))
 
 
 def _clear_directory(dir: str):
@@ -29,9 +35,9 @@ def _create_random_files(count: int, size_bytes: int, dir: str):
     block_size_bytes = _parse_bytes("1G")
 
     for i in range(count):
-        file_name = f'file_{i + 1}'
+        file_name = f"file_{i + 1}"
         file_path = os.path.join(dir, file_name)
-        with open(file_path, 'wb') as f:
+        with open(file_path, "wb") as f:
             written = 0
             while written < size_bytes:
                 size = min(block_size_bytes, size_bytes - written)
@@ -55,15 +61,21 @@ def create_upload_files(count: int, size: str):
 
 
 def _tool_run(tool: str, cmd: list[str], server=False) -> str:
-    result = subprocess.run([
-        "docker",
-        "compose",
-        "--project-directory",
-        str(benchmarks_dir),
-        "exec",
-        "--interactive=false",
-        tool + ("-server" if server else "-client"),
-    ] + cmd, capture_output=True, text=True)
+    container = _tool_containers.get(tool, tool)
+    result = subprocess.run(
+        [
+            "docker",
+            "compose",
+            "--project-directory",
+            str(benchmarks_dir),
+            "exec",
+            "--interactive=false",
+            container + ("-server" if server else "-client"),
+        ]
+        + cmd,
+        capture_output=True,
+        text=True,
+    )
     return result.stderr.strip()
 
 
@@ -74,9 +86,37 @@ def tool_download(tool: str, files: list[str]) -> [float, str]:
 
     match tool:
         case "ftp":
-            output = _tool_run(tool, ["lftp", "-c", f'set xfer:clobber on; open ftp-server; mget {" ".join(map(lambda f: "files/" + f, files))}'])
+            output = _tool_run(
+                tool,
+                [
+                    "lftp",
+                    "-c",
+                    f'set xfer:clobber on; set ftp:ssl-allow no; open ftp-server; mget {" ".join(map(lambda f: "files/" + f, files))}',
+                ],
+            )
+        case "ftps":
+            output = _tool_run(
+                tool,
+                [
+                    "lftp",
+                    "-c",
+                    f'set xfer:clobber on; set ftp:ssl-force yes; set ftp:ssl-protect-data yes; set ftp:ssl-protect-list yes; set ssl:verify-certificate no; open ftp-server; mget {" ".join(map(lambda f: "files/" + f, files))}',
+                ],
+            )
         case "http3":
-            output = _tool_run(tool, ["curl", "-kZ", "--http3", "--parallel-max", "10", "--parallel-immediate", "--remote-name-all"] + list(map(lambda f: "https://http3-server/files/" + f, files)))
+            output = _tool_run(
+                tool,
+                [
+                    "curl",
+                    "-kZ",
+                    "--http3",
+                    "--parallel-max",
+                    "10",
+                    "--parallel-immediate",
+                    "--remote-name-all",
+                ]
+                + list(map(lambda f: "https://http3-server/files/" + f, files)),
+            )
         case _:
             sys.exit("tool_download: unsupported tool " + tool)
 
@@ -91,7 +131,23 @@ def tool_upload(tool: str, file: str) -> [float, str]:
 
     match tool:
         case "ftp":
-            output = _tool_run(tool, ["lftp", "-c", f'open ftp-server; put /ftp-files/uploads/{file}'])
+            output = _tool_run(
+                tool,
+                [
+                    "lftp",
+                    "-c",
+                    f"set ftp:ssl-allow no; open ftp-server; put /ftp-files/uploads/{file}",
+                ],
+            )
+        case "ftps":
+            output = _tool_run(
+                tool,
+                [
+                    "lftp",
+                    "-c",
+                    f"set ftp:ssl-force yes; set ftp:ssl-protect-data yes; set ftp:ssl-protect-list yes; set ssl:verify-certificate no; open ftp-server; put /ftp-files/uploads/{file}",
+                ],
+            )
         # TODO: add http3 support
         case _:
             sys.exit("tool_upload: unsupported tool " + tool)
@@ -103,64 +159,69 @@ def tool_upload(tool: str, file: str) -> [float, str]:
 def tc_add_download(tool: str, rule: str):
     """Add tc rule that affects downloads with the given tool."""
     # tc applies to egress (outgoing traffic)
-    _tool_run(tool, [
-        "tc",
-        "qdisc",
-        "add",
-        "dev",
-        "eth0",
-    ] + rule.split(" "), server=True)
+    _tool_run(
+        tool,
+        [
+            "tc",
+            "qdisc",
+            "add",
+            "dev",
+            "eth0",
+        ]
+        + rule.split(" "),
+        server=True,
+    )
 
 
 def tc_add_download_all(rule: str):
     """Add tc rule that affects downloads with all tools."""
-    for tool in tools:
-        tc_add_download(tool, rule)
+    for container in _containers:
+        tc_add_download(container, rule)
 
 
 def set_packet_loss_download(loss: float):
-    for tool in tools:
-        _tool_run(tool, "nft add table inet loss".split(" "), server=True)
-        _tool_run(tool, "nft add chain inet loss postrouting { type filter hook output priority 0 \\; }".split(" "), server=True)
-        _tool_run(tool, f"nft add rule inet loss output random < 1.0 drop".split(" "), server=True)
+    for container in _containers:
+        _tool_run(container, "nft add table inet loss".split(" "), server=True)
+        _tool_run(
+            container,
+            "nft add chain inet loss postrouting { type filter hook output priority 0 \\; }".split(
+                " "
+            ),
+            server=True,
+        )
+        _tool_run(
+            container,
+            f"nft add rule inet loss output random < 1.0 drop".split(" "),
+            server=True,
+        )
 
 
 def tc_add_upload(tool: str, rule: str):
     """Add tc rule that affects uploads with the given tool."""
-    _tool_run(tool, [
-        "tc",
-        "qdisc",
-        "add",
-        "dev",
-        "eth0",
-    ] + rule.split(" "))
+    _tool_run(
+        tool,
+        [
+            "tc",
+            "qdisc",
+            "add",
+            "dev",
+            "eth0",
+        ]
+        + rule.split(" "),
+    )
 
 
 def tc_add_upload_all(rule: str):
     """Add tc rule that affects uploads with all tools."""
-    for tool in tools:
-        tc_add_upload(tool, rule)
+    for container in _containers:
+        tc_add_upload(container, rule)
 
 
 def net_cleanup():
     """Cleanup applied tc rules for all tools."""
-    for tool in tools:
-        _tool_run(tool, "nft delete table inet loss".split(" "), server=True)
+    for container in _containers:
+        _tool_run(container, "nft delete table inet loss".split(" "), server=True)
 
-        _tool_run(tool, [
-            "tc",
-            "qdisc",
-            "del",
-            "dev",
-            "eth0",
-            "root"
-        ])
+        _tool_run(container, ["tc", "qdisc", "del", "dev", "eth0", "root"])
 
-        _tool_run(tool, [
-            "tc",
-            "qdisc",
-            "del",
-            "dev",
-            "eth0",
-            "root"
-        ], server=True)
+        _tool_run(container, ["tc", "qdisc", "del", "dev", "eth0", "root"], server=True)

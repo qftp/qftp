@@ -9,13 +9,16 @@ for size in file_sizes:
     print(f'Testing {size}...')
     utils.create_download_files(1, size)
     print("Generated files")
-    ftp_time_sec, _ = utils.tool_download("ftp", ["file_1"])
-    print("ftp done")
-    http3_time_sec, out = utils.tool_download("http3", ["file_1"])
-    print("http3 done")
-    print(out)
-    times.append({"ftp": ftp_time_sec, "http3": http3_time_sec})
+    run_times = {}
+    for tool in utils.tools:
+        time_sec, out = utils.tool_download(tool, ["file_1"])
+        print(f"{tool} done")
+        if out:
+            print(out)
+        run_times[tool] = time_sec
+    times.append(run_times)
 
-print("file size,ftp(s),http3(s)")
+print("file size," + ",".join(f"{t}(s)" for t in utils.tools))
 for i, size in enumerate(file_sizes):
-    print(f'{size},{times[i]["ftp"]},{times[i]["http3"]}')
+    row = ",".join(str(times[i][t]) for t in utils.tools)
+    print(f'{size},{row}')

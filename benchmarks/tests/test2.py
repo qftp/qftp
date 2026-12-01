@@ -9,12 +9,15 @@ for count in file_counts:
     print(f'Testing {count} files...')
     utils.create_download_files(count, "100M")
     names = [f"file_{i}" for i in range(1, count + 1)]
-    ftp_time_sec, out = utils.tool_download("ftp", names)
-    print(out)
-    http3_time_sec, out = utils.tool_download("http3", names)
-    print(out)
-    times.append({"ftp": ftp_time_sec, "http3": http3_time_sec})
+    run_times = {}
+    for tool in utils.tools:
+        time_sec, out = utils.tool_download(tool, names)
+        if out:
+            print(out)
+        run_times[tool] = time_sec
+    times.append(run_times)
 
-print("file count,ftp(s),http3(s)")
+print("file count," + ",".join(f"{t}(s)" for t in utils.tools))
 for i, count in enumerate(file_counts):
-    print(f'{count},{times[i]["ftp"]},{times[i]["http3"]}')
+    row = ",".join(str(times[i][t]) for t in utils.tools)
+    print(f'{count},{row}')

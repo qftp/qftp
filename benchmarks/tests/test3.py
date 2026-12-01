@@ -10,12 +10,15 @@ for bandwidth in bandwidths:
     utils.tc_add_download_all(f"root cake bandwidth {bandwidth} rtt 20ms besteffort")
 
     print(f'Testing {bandwidth}...')
-    ftp_time_sec, out = utils.tool_download("ftp", names)
-    print(out)
-    http3_time_sec, out = utils.tool_download("http3", names)
-    print(out)
-    times.append({"ftp": ftp_time_sec, "http3": http3_time_sec})
+    run_times = {}
+    for tool in utils.tools:
+        time_sec, out = utils.tool_download(tool, names)
+        if out:
+            print(out)
+        run_times[tool] = time_sec
+    times.append(run_times)
 
-print("bandwidth,ftp(s),http3(s)")
+print("bandwidth," + ",".join(f"{t}(s)" for t in utils.tools))
 for i, bandwidth in enumerate(bandwidths):
-    print(f'{bandwidth},{times[i]["ftp"]},{times[i]["http3"]}')
+    row = ",".join(str(times[i][t]) for t in utils.tools)
+    print(f'{bandwidth},{row}')
