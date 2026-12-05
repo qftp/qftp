@@ -53,13 +53,6 @@ def create_download_files(count: int, size: str):
     _create_random_files(count, _parse_bytes(size), download_dir)
 
 
-def create_upload_files(count: int, size: str):
-    """Create `count` files with random contents of size `size` for upload tests."""
-    upload_dir = benchmarks_dir / "upload-files"
-    _clear_directory(upload_dir)
-    _create_random_files(count, _parse_bytes(size), upload_dir)
-
-
 def _tool_run(tool: str, cmd: list[str], server=False) -> str:
     container = _tool_containers.get(tool, tool)
     result = subprocess.run(
@@ -79,7 +72,7 @@ def _tool_run(tool: str, cmd: list[str], server=False) -> str:
     return result.stderr.strip()
 
 
-def tool_download(tool: str, files: list[str]) -> [float, str]:
+def tool_download(tool: str, files: list[str]) -> tuple[float, str]:
     """Download `files` using `tool` and return the time in seconds it took."""
     start = time.perf_counter()
     output = ""
@@ -124,38 +117,6 @@ def tool_download(tool: str, files: list[str]) -> [float, str]:
     return end - start, output
 
 
-def tool_upload(tool: str, file: str) -> [float, str]:
-    """Upload `file` using `tool` and return the time in seconds it took."""
-    start = time.perf_counter()
-    output = ""
-
-    match tool:
-        case "ftp":
-            output = _tool_run(
-                tool,
-                [
-                    "lftp",
-                    "-c",
-                    f"set ftp:ssl-allow no; open ftp-server; put /ftp-files/uploads/{file}",
-                ],
-            )
-        case "ftps":
-            output = _tool_run(
-                tool,
-                [
-                    "lftp",
-                    "-c",
-                    f"set ftp:ssl-force yes; set ftp:ssl-protect-data yes; set ftp:ssl-protect-list yes; set ssl:verify-certificate no; open ftp-server; put /ftp-files/uploads/{file}",
-                ],
-            )
-        # TODO: add http3 support
-        case _:
-            sys.exit("tool_upload: unsupported tool " + tool)
-
-    end = time.perf_counter()
-    return end - start, output
-
-
 def tc_add_download(tool: str, rule: str):
     """Add tc rule that affects downloads with the given tool."""
     # tc applies to egress (outgoing traffic)
@@ -194,27 +155,6 @@ def set_packet_loss_download(loss: float):
             f"nft add rule inet loss output random < 1.0 drop".split(" "),
             server=True,
         )
-
-
-def tc_add_upload(tool: str, rule: str):
-    """Add tc rule that affects uploads with the given tool."""
-    _tool_run(
-        tool,
-        [
-            "tc",
-            "qdisc",
-            "add",
-            "dev",
-            "eth0",
-        ]
-        + rule.split(" "),
-    )
-
-
-def tc_add_upload_all(rule: str):
-    """Add tc rule that affects uploads with all tools."""
-    for container in _containers:
-        tc_add_upload(container, rule)
 
 
 def net_cleanup():
