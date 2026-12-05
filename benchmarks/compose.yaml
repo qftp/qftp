@@ -15,6 +15,20 @@ services:
       - ./upload-files:/ftp-files/uploads
     cap_add:
       - NET_ADMIN
+  http2-server:
+    build:
+      context: ./tools/http2/server
+    volumes:
+      - ./download-files:/var/www/html/files
+    cap_add:
+      - NET_ADMIN
+  http2-client:
+    build:
+      context: ./tools/http2/client
+    volumes:
+      - ./upload-files:/files/uploads
+    cap_add:
+      - NET_ADMIN
   http3-server:
     build:
       context: ./tools/http3/server

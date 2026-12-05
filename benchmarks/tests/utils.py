@@ -6,11 +6,13 @@ from pathlib import Path
 import shutil
 
 benchmarks_dir = Path(__file__).resolve().parent.parent
-tools = ["ftp", "ftps", "sftp", "http3", "uftp", "uftp-enc"]
+tools = ["ftp", "ftps", "sftp", "http2", "https2", "http3", "uftp", "uftp-enc"]
 _tool_containers = {
     "ftp": "ftp",
     "ftps": "ftp",
     "sftp": "sftp",
+    "http2": "http2",
+    "https2": "http2",
     "http3": "http3",
     "uftp": "uftp",
     "uftp-enc": "uftp",
@@ -109,6 +111,34 @@ def tool_download(tool: str, files: list[str]) -> tuple[float, str]:
                     "_",
                 ]
                 + files,
+            )
+        case "http2":
+            output = _tool_run(
+                tool,
+                [
+                    "curl",
+                    "-Z",
+                    "--http2-prior-knowledge",
+                    "--parallel-max",
+                    "10",
+                    "--parallel-immediate",
+                    "--remote-name-all",
+                ]
+                + list(map(lambda f: "http://http2-server/files/" + f, files)),
+            )
+        case "https2":
+            output = _tool_run(
+                tool,
+                [
+                    "curl",
+                    "-kZ",
+                    "--http2",
+                    "--parallel-max",
+                    "10",
+                    "--parallel-immediate",
+                    "--remote-name-all",
+                ]
+                + list(map(lambda f: "https://http2-server/files/" + f, files)),
             )
         case "http3":
             output = _tool_run(
