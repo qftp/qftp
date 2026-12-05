@@ -6,10 +6,11 @@ from pathlib import Path
 import shutil
 
 benchmarks_dir = Path(__file__).resolve().parent.parent
-tools = ["ftp", "ftps", "http3"]
+tools = ["ftp", "ftps", "sftp", "http3"]
 _tool_containers = {
     "ftp": "ftp",
     "ftps": "ftp",
+    "sftp": "sftp",
     "http3": "http3",
 }
 _containers = list(dict.fromkeys(_tool_containers.values()))
@@ -95,6 +96,17 @@ def tool_download(tool: str, files: list[str]) -> tuple[float, str]:
                     "-c",
                     f'set xfer:clobber on; set ftp:ssl-force yes; set ftp:ssl-protect-data yes; set ftp:ssl-protect-list yes; set ssl:verify-certificate no; open ftp-server; mget {" ".join(map(lambda f: "files/" + f, files))}',
                 ],
+            )
+        case "sftp":
+            output = _tool_run(
+                tool,
+                [
+                    "sh",
+                    "-c",
+                    'for f in "$@"; do printf "get files/%s\\n" "$f"; done | sftp -b - sftp-server',
+                    "_",
+                ]
+                + files,
             )
         case "http3":
             output = _tool_run(

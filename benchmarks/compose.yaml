@@ -29,3 +29,24 @@ services:
       - ./upload-files:/files/uploads
     cap_add:
       - NET_ADMIN
+  sftp-server:
+    build:
+      context: ./tools/sftp/server
+    volumes:
+      - ./download-files:/home/benchmark/files
+      - sftp-keys:/sftp-keys
+    cap_add:
+      - NET_ADMIN
+  sftp-client:
+    build:
+      context: ./tools/sftp/client
+    depends_on:
+      - sftp-server
+    volumes:
+      - ./upload-files:/files/uploads
+      - sftp-keys:/root/.ssh/keys:ro
+    cap_add:
+      - NET_ADMIN
+
+volumes:
+  sftp-keys:
