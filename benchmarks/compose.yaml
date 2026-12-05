@@ -47,6 +47,20 @@ services:
       - sftp-keys:/root/.ssh/keys:ro
     cap_add:
       - NET_ADMIN
+  uftp-server:
+    build:
+      context: ./tools/uftp/server
+    volumes:
+      - ./download-files:/files
+    cap_add:
+      - NET_ADMIN
+  uftp-client:
+    build:
+      context: ./tools/uftp/client
+    volumes:
+      - ./upload-files:/files/uploads
+    cap_add:
+      - NET_ADMIN
 
 volumes:
   sftp-keys:

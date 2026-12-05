@@ -6,12 +6,14 @@ from pathlib import Path
 import shutil
 
 benchmarks_dir = Path(__file__).resolve().parent.parent
-tools = ["ftp", "ftps", "sftp", "http3"]
+tools = ["ftp", "ftps", "sftp", "http3", "uftp", "uftp-enc"]
 _tool_containers = {
     "ftp": "ftp",
     "ftps": "ftp",
     "sftp": "sftp",
     "http3": "http3",
+    "uftp": "uftp",
+    "uftp-enc": "uftp",
 }
 _containers = list(dict.fromkeys(_tool_containers.values()))
 
@@ -121,6 +123,48 @@ def tool_download(tool: str, files: list[str]) -> tuple[float, str]:
                     "--remote-name-all",
                 ]
                 + list(map(lambda f: "https://http3-server/files/" + f, files)),
+            )
+        case "uftp":
+            output = _tool_run(
+                tool,
+                [
+                    "uftp",
+                    "-x",
+                    "0",
+                    "-C",
+                    "tfmcc",
+                    "-M",
+                    "uftp-client",
+                    "-H",
+                    "0x00000001",
+                    "-Y",
+                    "none",
+                ]
+                + files,
+                server=True,
+            )
+        case "uftp-enc":
+            output = _tool_run(
+                tool,
+                [
+                    "uftp",
+                    "-x",
+                    "0",
+                    "-C",
+                    "tfmcc",
+                    "-M",
+                    "uftp-client",
+                    "-H",
+                    "0x00000001",
+                    "-Y",
+                    "aes256-gcm",
+                    "-h",
+                    "sha256",
+                    "-k",
+                    "/etc/uftp/server.key",
+                ]
+                + files,
+                server=True,
             )
         case _:
             sys.exit("tool_download: unsupported tool " + tool)
