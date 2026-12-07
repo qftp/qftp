@@ -6,6 +6,7 @@ RUN apt-get update && apt-get install -y \
     iputils-ping \
     iproute2 \
     nftables \
+    ethtool \
     && rm -rf /var/lib/apt/lists/*
 
 RUN mkdir -p /etc/uftp /files && \

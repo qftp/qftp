@@ -1,24 +1,35 @@
+"""Test 1: Download time vs. single file size (1 Gbit/s, 10 ms true RTT)."""
+
 import utils
 
-utils.net_cleanup()
-utils.tc_add_download_all("root cake bandwidth 1gbit rtt 10ms besteffort")
 
-file_sizes = ["1M", "10M", "50M", "100M", "250M", "500M", "1G", "2G", "5G"]
-times = []
-for size in file_sizes:
-    print(f'Testing {size}...')
-    utils.create_download_files(1, size)
-    print("Generated files")
-    run_times = {}
-    for tool in utils.tools:
-        time_sec, out = utils.tool_download(tool, ["file_1"])
-        print(f"{tool} done")
-        if out:
-            print(out)
-        run_times[tool] = time_sec
-    times.append(run_times)
+def main():
+    args = utils.parse_benchmark_args(
+        "Test 1: Single-file download time vs. file size",
+        default_output="results1.csv",
+        default_timeout=300.0,
+    )
+    containers = utils.containers_for_tools(args.selected_tools)
+    file_sizes = (
+        ["1M", "10M", "50M"]
+        if args.quick
+        else ["1M", "10M", "50M", "100M", "250M", "500M", "1G", "2G", "5G"]
+    )
 
-print("file size," + ",".join(f"{t}(s)" for t in utils.tools))
-for i, size in enumerate(file_sizes):
-    row = ",".join(str(times[i][t]) for t in utils.tools)
-    print(f'{size},{row}')
+    utils.configure_network(bandwidth="1gbit", rtt_ms=10.0, containers=containers)
+
+    utils.run_benchmark_grid(
+        param_name="file_size",
+        param_values=file_sizes,
+        selected_tools=args.selected_tools,
+        reps=args.reps,
+        output_csv=args.output,
+        setup_point=lambda size: utils.create_download_files(1, size),
+        run_single=lambda tool, _size: utils.tool_download(
+            tool, ["file_1"], timeout=args.timeout
+        ),
+    )
+
+
+if __name__ == "__main__":
+    main()

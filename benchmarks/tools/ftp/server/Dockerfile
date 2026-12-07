@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y \
     iputils-ping \
     iproute2 \
     nftables \
+    ethtool \
     && rm -rf /var/lib/apt/lists/*
 
 RUN useradd -m benchmark && \
@@ -24,7 +25,7 @@ RUN openssl req -x509 -nodes -days 365 -newkey rsa:2048 \
 
 COPY vsftpd.conf /etc/vsftpd.conf
 
-EXPOSE 21 21100-21110
+EXPOSE 21 21100-21500
 
 # Run vsftpd under tini so it is not PID 1 (avoids vsftpd SIGCHLD crash when reaping orphaned SSL helper grandchildren)
 ENTRYPOINT ["/usr/bin/tini", "--"]

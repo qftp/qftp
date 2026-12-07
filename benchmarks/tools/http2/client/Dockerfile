@@ -6,10 +6,12 @@ RUN apt-get update && apt-get install -y \
     iputils-ping \
     iproute2 \
     nftables \
+    ethtool \
+    conntrack \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /files/uploads
+RUN mkdir -p /files/uploads /downloads
 
-WORKDIR /files
+WORKDIR /downloads
 
 CMD ["sleep", "infinity"]

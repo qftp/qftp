@@ -6,12 +6,14 @@ RUN apt-get update && apt-get install -y \
     iputils-ping \
     iproute2 \
     nftables \
+    ethtool \
+    conntrack \
     && rm -rf /var/lib/apt/lists/*
 
-RUN mkdir -p /root/.ssh /files/uploads && chmod 700 /root/.ssh
+RUN mkdir -p /root/.ssh /files/uploads /downloads && chmod 700 /root/.ssh
 
 COPY --chmod=600 ssh_config /root/.ssh/config
 
-WORKDIR /files
+WORKDIR /downloads
 
 CMD ["sleep", "infinity"]
