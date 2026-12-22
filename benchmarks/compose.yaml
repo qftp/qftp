@@ -75,6 +75,24 @@ services:
       - ./upload-files:/files/uploads
     cap_add:
       - NET_ADMIN
+  qftp-server:
+    build:
+      context: ..
+      dockerfile: benchmarks/tools/qftp/Dockerfile
+      target: server
+    volumes:
+      - ./download-files:/files
+    cap_add:
+      - NET_ADMIN
+  qftp-client:
+    build:
+      context: ..
+      dockerfile: benchmarks/tools/qftp/Dockerfile
+      target: client
+    volumes:
+      - ./upload-files:/files/uploads
+    cap_add:
+      - NET_ADMIN
 
 volumes:
   sftp-keys:

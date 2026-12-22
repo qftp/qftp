@@ -1,7 +1,7 @@
 # File transfer benchmarks
 
 This directory contains a Docker Compose benchmark suite comparing file transfer protocols and tools across TCP, UDP, and QUIC:
-`ftp`, `ftps`, `sftp`, `http2`, `https2`, `http3`, `uftp`, and `uftp-enc`.
+`ftp`, `ftps`, `sftp`, `http2`, `https2`, `http3`, `uftp`, `uftp-enc`, and `qftp`.
 
 Per tool family, two `debian:13-slim` containers (`*-server` and `*-client`) are defined in `tools/` with `NET_ADMIN` enabled for bidirectional `tc-netem` and `nftables` network emulation.
 

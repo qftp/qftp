@@ -15,7 +15,7 @@ benchmarks_dir = Path(__file__).resolve().parent.parent
 download_dir = benchmarks_dir / "download-files"
 upload_dir = benchmarks_dir / "upload-files"
 
-tools = ["ftp", "ftps", "sftp", "http2", "https2", "http3", "uftp", "uftp-enc"]
+tools = ["ftp", "ftps", "sftp", "http2", "https2", "http3", "uftp", "uftp-enc", "qftp"]
 _tool_containers = {
     "ftp": "ftp",
     "ftps": "ftp",
@@ -25,6 +25,7 @@ _tool_containers = {
     "http3": "http3",
     "uftp": "uftp",
     "uftp-enc": "uftp",
+    "qftp": "qftp",
 }
 _containers = list(dict.fromkeys(_tool_containers.values()))
 
@@ -354,6 +355,13 @@ def _build_download_command(
                     "done"
                 )
                 return ["sh", "-c", script, "_"] + files, True
+            case "qftp":
+                script = (
+                    'for f in "$@"; do '
+                    'qftp client -c "open qftp-server; get $f" || exit $?; '
+                    "done"
+                )
+                return ["sh", "-c", script, "_"] + files, False
             case _:
                 sys.exit("tool_download: unsupported tool " + tool)
 
@@ -443,6 +451,16 @@ def _build_download_command(
                 "-k",
                 "/etc/uftp/server.key",
             ] + files, True
+        case "qftp":
+            remote_files = " ".join(files)
+            return [
+                "qftp",
+                "client",
+                "--parallel",
+                str(parallel_max),
+                "-c",
+                f"open qftp-server; mget {remote_files}",
+            ], False
         case _:
             sys.exit("tool_download: unsupported tool " + tool)
 
