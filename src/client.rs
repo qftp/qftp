@@ -1,83 +1,167 @@
 use crate::common;
-use io::Write;
 use rand::TryRng;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{File, OpenOptions};
-use std::io;
-use std::io::Read;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::io::{self, BufWriter, Read, Write};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-pub fn run() {
-    println!("qftp client - type ? for help");
-    let mut client = Client::new();
+const STREAM_CHUNK_SIZE: usize = 64 * 1024;
+const MIN_SOCKET_TIMEOUT: Duration = Duration::from_micros(100);
+const INTERACTIVE_POLL_CAP: Duration = Duration::from_millis(5);
+const BATCH_IDLE_POLL_CAP: Duration = Duration::from_micros(250);
+const BATCH_ACTIVE_POLL_CAP: Duration = Duration::from_millis(50);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
+pub struct ClientOptions {
+    pub commands: Option<String>,
+    pub parallel_max: usize,
+}
+
+pub fn run(opts: ClientOptions) -> Result<(), String> {
+    let mut client = Client::new(opts.parallel_max, opts.commands.is_none());
+
+    if let Some(cmd_str) = opts.commands {
+        let result = run_batch(&mut client, &cmd_str);
+        client.close();
+        return result;
+    }
+
+    println!("qftp client - type ? for help");
     loop {
-        // Prompt
         print!("> ");
         io::stdout().flush().expect("Failed to flush stdout");
 
-        // Get input
         let mut input = String::new();
-        io::stdin()
+        let bytes_read = io::stdin()
             .read_line(&mut input)
             .expect("Failed to read stdin");
+        if bytes_read == 0 {
+            // EOF on stdin (e.g. piped commands)
+            break;
+        }
 
-        // Tokenize (support quoted file names with spaces)
-        let mut tokens: Vec<String> = vec![];
-        let mut token = String::new();
-        let mut in_quotes = false;
-        for ch in input.trim().chars() {
-            match ch {
-                ' ' if !in_quotes => {
-                    tokens.push(token);
-                    token = String::new()
-                }
-                '"' => in_quotes = !in_quotes,
-                _ => token.push(ch),
+        let mut should_quit = false;
+        for segment in split_commands(&input) {
+            let tokens = tokenize(&segment);
+            if tokens.is_empty() {
+                continue;
+            }
+            if tokens[0] == "q" {
+                should_quit = true;
+                break;
+            }
+            if let Err(err) = client.execute(&tokens, false) {
+                eprintln!("{err}");
             }
         }
-        if !token.is_empty() {
-            tokens.push(token);
-        }
-
-        if tokens.is_empty() || tokens[0].is_empty() {
-            continue;
-        }
-
-        let args = &tokens[1..];
-
-        // Run command
-        match tokens[0].as_str() {
-            "open" => client.open(args),
-            "get" => client.get(args),
-            "mget" => client.mget(args),
-            "put" => client.put(args),
-            "?" => print_help(),
-            "q" => break,
-            cmd => {
-                eprintln!("Unknown command: {cmd}");
-            }
+        if should_quit {
+            break;
         }
     }
+
+    let wait_res = client.wait_all();
+    client.close();
+    wait_res
+}
+
+fn run_batch(client: &mut Client, cmd_str: &str) -> Result<(), String> {
+    for segment in split_commands(cmd_str) {
+        let tokens = tokenize(&segment);
+        if tokens.is_empty() {
+            continue;
+        }
+        if tokens[0] == "q" {
+            break;
+        }
+        client.execute(&tokens, true)?;
+    }
+    client.wait_all()
+}
+
+fn split_commands(input: &str) -> Vec<String> {
+    let mut commands = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+
+    for ch in input.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(ch);
+            }
+            ';' | '\n' if !in_quotes => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    commands.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        commands.push(trimmed.to_string());
+    }
+
+    commands
+}
+
+fn tokenize(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut token = String::new();
+    let mut in_quotes = false;
+
+    for ch in input.trim().chars() {
+        match ch {
+            ' ' | '\t' if !in_quotes => {
+                if !token.is_empty() {
+                    tokens.push(std::mem::take(&mut token));
+                }
+            }
+            '"' => in_quotes = !in_quotes,
+            _ => token.push(ch),
+        }
+    }
+
+    if !token.is_empty() {
+        tokens.push(token);
+    }
+
+    tokens
 }
 
 fn print_help() {
     println!(
-        "open <url> - connect to a qftp server
+        "open <host> - connect to a qftp server
 get <file> - download a file
 mget <file1> ... <fileX> - download multiple files in parallel
 put <file> - upload a file
 q - quit
 ? - print this information"
-    )
+    );
+}
+
+struct PendingDownload {
+    remote_path: String,
+    local_save_path: PathBuf,
+}
+
+enum SinkState {
+    AwaitingHeader,
+    Receiving(BufWriter<File>),
+    ReceivingError(Vec<u8>),
 }
 
 struct ClientSink {
-    file_writer: File,
-    is_initialized: bool,
+    remote_path: String,
+    local_save_path: PathBuf,
+    state: SinkState,
 }
 
 struct ClientUpload {
@@ -86,383 +170,839 @@ struct ClientUpload {
     pos: usize,
     len: usize,
     reached_eof: bool,
-    is_authorized: bool, // Set to true once server sends common::RES_UPLOAD_START
+    fin_sent: bool,
+    is_authorized: bool,
     failed: bool,
 }
 
 pub enum Command {
     Download {
         remote_path: String,
-        local_save_path: String,
+        local_save_path: PathBuf,
     },
     Upload {
-        local_path: String,
+        local_path: PathBuf,
         remote_save_path: String,
     },
+    WaitAll(mpsc::Sender<Result<(), String>>),
+    Close,
 }
 
 struct Client {
     sender: Option<mpsc::Sender<Command>>,
+    handle: Option<JoinHandle<()>>,
+    parallel_max: usize,
+    interactive: bool,
 }
 
 impl Client {
-    fn new() -> Client {
-        return Client { sender: None };
+    fn new(parallel_max: usize, interactive: bool) -> Client {
+        Client {
+            sender: None,
+            handle: None,
+            parallel_max,
+            interactive,
+        }
+    }
+
+    fn execute(&mut self, tokens: &[String], batch_mode: bool) -> Result<(), String> {
+        let args = &tokens[1..];
+        match tokens[0].as_str() {
+            "open" => self.open(args, !batch_mode),
+            "get" => {
+                self.get(args)?;
+                if batch_mode {
+                    self.wait_all()?;
+                }
+                Ok(())
+            }
+            "mget" => {
+                self.mget(args)?;
+                if batch_mode {
+                    self.wait_all()?;
+                }
+                Ok(())
+            }
+            "put" => {
+                self.put(args)?;
+                if batch_mode {
+                    self.wait_all()?;
+                }
+                Ok(())
+            }
+            "?" => {
+                print_help();
+                Ok(())
+            }
+            cmd => Err(format!("Unknown command: {cmd}")),
+        }
+    }
+
+    fn wait_all(&mut self) -> Result<(), String> {
+        let Some(ref sender) = self.sender else {
+            return Ok(());
+        };
+        let (tx, rx) = mpsc::channel();
+        sender
+            .send(Command::WaitAll(tx))
+            .map_err(|e| format!("Connection thread disconnected: {e}"))?;
+        rx.recv()
+            .map_err(|e| format!("Connection thread terminated unexpectedly: {e}"))?
+    }
+
+    fn close(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Command::Close);
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 
     /// Open a new connection to a qftp server.
-    fn open(&mut self, args: &[String]) {
+    fn open(&mut self, args: &[String], wait_for_handshake: bool) -> Result<(), String> {
         if args.len() != 1 {
-            eprintln!("Usage: open <url>");
-            return;
+            return Err("Usage: open <host>".to_string());
         }
 
-        let url = args[0].as_str();
-        let Ok(dest_ip) = url.parse::<IpAddr>() else {
-            eprint!("Failed to parse url");
-            return;
-        };
-        let server_addr = SocketAddr::new(dest_ip, common::QFTP_PORT);
+        // Cleanly close any existing connection before opening a new one.
+        self.close();
+
+        let host_arg = args[0].as_str();
+        let (server_name, server_addr) = resolve_server_addr(host_arg)?;
 
         let (tx, rx) = mpsc::channel::<Command>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let parallel_max = self.parallel_max;
+        let interactive = self.interactive;
 
-        thread::spawn(move || {
-            let mut config =
-                common::new_quiche_config(false).expect("Failed to create quiche config");
-
-            let socket = UdpSocket::bind("127.0.0.1:0").expect("Failed to bind UDP socket");
-            socket
-                .set_nonblocking(true)
-                .expect("Failed to make socket nonblocking");
-            let local_addr = socket
-                .local_addr()
-                .expect("Failed to get UDP socket local_addr");
-
-            let mut scid_bytes = vec![0u8; quiche::MAX_CONN_ID_LEN];
-            rand::rng()
-                .try_fill_bytes(&mut scid_bytes)
-                .expect("Failed to generate connection ID");
-            let scid = quiche::ConnectionId::from_vec(scid_bytes);
-
-            let mut conn = quiche::connect(
-                Some("localhost"),
-                &scid,
-                local_addr,
+        let handle = thread::spawn(move || {
+            run_quic_client_loop(
+                server_name,
                 server_addr,
-                &mut config,
-            )
-            .expect("Failed to create quiche connection");
+                parallel_max,
+                interactive,
+                rx,
+                ready_tx,
+            );
+        });
 
-            let mut buf = [0; 65535];
-            let mut out = [0; 65535];
+        if !wait_for_handshake {
+            self.sender = Some(tx);
+            self.handle = Some(handle);
+            return Ok(());
+        }
 
-            let mut next_stream_id: u64 = 0;
-            let mut client_sinks: HashMap<u64, ClientSink> = HashMap::new();
-            let mut client_uploads: HashMap<u64, ClientUpload> = HashMap::new();
+        match ready_rx.recv_timeout(HANDSHAKE_TIMEOUT) {
+            Ok(Ok(())) => {
+                self.sender = Some(tx);
+                self.handle = Some(handle);
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                let _ = tx.send(Command::Close);
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = tx.send(Command::Close);
+                let _ = handle.join();
+                Err(format!(
+                    "Timed out connecting to {host_arg} ({server_addr})"
+                ))
+            }
+        }
+    }
 
-            loop {
-                // Read MPSC channel
-                if conn.is_established() {
-                    while let Ok(cmd) = rx.try_recv() {
-                        match cmd {
-                            Command::Download {
-                                remote_path,
-                                local_save_path,
-                            } => {
-                                let stream_id = next_stream_id;
-                                next_stream_id += 4;
+    /// Download a single file from the active server connection.
+    fn get(&mut self, args: &[String]) -> Result<(), String> {
+        if args.len() != 1 {
+            return Err("Usage: get <file>".to_string());
+        }
 
-                                if let Ok(file) = OpenOptions::new()
-                                    .create(true)
-                                    .append(true)
-                                    .open(&local_save_path)
-                                {
-                                    client_sinks.insert(
-                                        stream_id,
-                                        ClientSink {
-                                            file_writer: file,
-                                            is_initialized: false,
-                                        },
-                                    );
+        let Some(ref sender) = self.sender else {
+            return Err("Start a connection with open <host> before calling get".to_string());
+        };
 
-                                    let mut payload = vec![common::CMD_DOWNLOAD];
-                                    payload.extend_from_slice(remote_path.as_bytes());
+        let remote_path = args[0].clone();
+        let local_save_path = local_basename(&remote_path)?;
 
-                                    conn.stream_send(stream_id, &payload, true).unwrap();
-                                    println!(
-                                        "[Client] Fired concurrent download request for {} on Stream {}",
-                                        remote_path, stream_id
-                                    );
-                                }
-                            }
-                            Command::Upload {
-                                local_path,
-                                remote_save_path,
-                            } => {
-                                let stream_id = next_stream_id;
-                                next_stream_id += 4;
+        sender
+            .send(Command::Download {
+                remote_path,
+                local_save_path,
+            })
+            .map_err(|err| format!("Failed to queue download: {err}"))
+    }
 
-                                match std::fs::File::open(&local_path) {
-                                    Ok(file) => {
-                                        let mut payload = vec![common::CMD_UPLOAD];
-                                        payload.extend_from_slice(remote_save_path.as_bytes());
+    /// Download multiple files from the active server connection.
+    fn mget(&mut self, args: &[String]) -> Result<(), String> {
+        if args.is_empty() {
+            return Err("Usage: mget <file1> ... <fileX>".to_string());
+        }
 
-                                        conn.stream_send(stream_id, &payload, false).unwrap();
-                                        println!(
-                                            "[Client] Handshaking upload for {} on Stream {}",
-                                            local_path, stream_id
-                                        );
+        let Some(ref sender) = self.sender else {
+            return Err("Start a connection with open <host> before calling mget".to_string());
+        };
 
-                                        client_uploads.insert(
-                                            stream_id,
-                                            ClientUpload {
-                                                file,
-                                                buf: vec![0; 4096],
-                                                pos: 0,
-                                                len: 0,
-                                                reached_eof: false,
-                                                is_authorized: false,
-                                                failed: false,
-                                            },
-                                        );
-                                    }
-                                    Err(e) => eprintln!("[Client] Local file error: {:?}", e),
-                                }
-                            }
-                        }
-                    }
+        for remote_path in args {
+            let local_save_path = local_basename(remote_path)?;
+            sender
+                .send(Command::Download {
+                    remote_path: remote_path.clone(),
+                    local_save_path,
+                })
+                .map_err(|err| format!("Failed to queue download: {err}"))?;
+        }
+
+        Ok(())
+    }
+
+    /// Upload a single file to the active server connection.
+    fn put(&mut self, args: &[String]) -> Result<(), String> {
+        if args.len() != 1 {
+            return Err("Usage: put <file>".to_string());
+        }
+
+        let Some(ref sender) = self.sender else {
+            return Err("Start a connection with open <host> before calling put".to_string());
+        };
+
+        let local_path = PathBuf::from(&args[0]);
+        let remote_save_path = Path::new(&local_path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("Invalid local file path: {}", args[0]))?
+            .to_string();
+
+        sender
+            .send(Command::Upload {
+                local_path,
+                remote_save_path,
+            })
+            .map_err(|err| format!("Failed to queue upload: {err}"))
+    }
+}
+
+fn local_basename(remote_path: &str) -> Result<PathBuf, String> {
+    Path::new(remote_path)
+        .file_name()
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("Invalid remote file path: {remote_path}"))
+}
+
+fn resolve_server_addr(host_arg: &str) -> Result<(String, SocketAddr), String> {
+    if let Ok(addr) = host_arg.parse::<SocketAddr>() {
+        return Ok((addr.ip().to_string(), addr));
+    }
+
+    let (server_name, target) = if host_arg.contains(':') {
+        let name = host_arg.split(':').next().unwrap_or(host_arg).to_string();
+        (name, host_arg.to_string())
+    } else {
+        (
+            host_arg.to_string(),
+            format!("{host_arg}:{}", common::QFTP_PORT),
+        )
+    };
+
+    let mut addrs = target
+        .to_socket_addrs()
+        .map_err(|e| format!("Failed to resolve {host_arg}: {e}"))?;
+
+    let mut fallback = None;
+    for addr in addrs.by_ref() {
+        if addr.is_ipv4() {
+            return Ok((server_name, addr));
+        }
+        if fallback.is_none() {
+            fallback = Some(addr);
+        }
+    }
+
+    fallback
+        .map(|addr| (server_name, addr))
+        .ok_or_else(|| format!("No socket address found for {host_arg}"))
+}
+
+fn run_quic_client_loop(
+    server_name: String,
+    server_addr: SocketAddr,
+    parallel_max: usize,
+    interactive: bool,
+    rx: mpsc::Receiver<Command>,
+    ready_tx: mpsc::Sender<Result<(), String>>,
+) {
+    let mut config = match common::new_quiche_config(false, None, None) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("Failed to create quiche config: {e:?}")));
+            return;
+        }
+    };
+
+    let bind_addr = if server_addr.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let socket = match UdpSocket::bind(bind_addr) {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("Failed to bind UDP socket: {e}")));
+            return;
+        }
+    };
+    let local_addr = match socket.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("Failed to get UDP socket local_addr: {e}")));
+            return;
+        }
+    };
+
+    let mut scid_bytes = vec![0u8; quiche::MAX_CONN_ID_LEN];
+    rand::rng()
+        .try_fill_bytes(&mut scid_bytes)
+        .expect("Failed to generate connection ID");
+    let scid = quiche::ConnectionId::from_vec(scid_bytes);
+
+    let mut conn = match quiche::connect(
+        Some(&server_name),
+        &scid,
+        local_addr,
+        server_addr,
+        &mut config,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = ready_tx.send(Err(format!("Failed to create quiche connection: {e:?}")));
+            return;
+        }
+    };
+
+    let mut buf = [0u8; 65535];
+    let mut out = [0u8; common::MAX_DATAGRAM_SIZE];
+    let mut chunk_buf = vec![0u8; STREAM_CHUNK_SIZE];
+
+    let mut next_stream_id: u64 = 0;
+    let mut pending_downloads: VecDeque<PendingDownload> = VecDeque::new();
+    let mut pending_uploads: VecDeque<(PathBuf, String)> = VecDeque::new();
+    let mut client_sinks: HashMap<u64, ClientSink> = HashMap::new();
+    let mut client_uploads: HashMap<u64, ClientUpload> = HashMap::new();
+    let mut waiters: Vec<mpsc::Sender<Result<(), String>>> = Vec::new();
+    let mut batch_error: Option<String> = None;
+    let mut ready_tx = Some(ready_tx);
+    let mut closing = false;
+
+    // Immediately send the Initial QUIC handshake packet.
+    flush_outgoing(&mut conn, &socket, &mut out);
+
+    loop {
+        // Notify open() caller as soon as the QUIC handshake completes.
+        if conn.is_established() {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Ok(()));
+            }
+        }
+
+        // Drain incoming commands from the CLI thread.
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                Command::Download {
+                    remote_path,
+                    local_save_path,
+                } => {
+                    pending_downloads.push_back(PendingDownload {
+                        remote_path,
+                        local_save_path,
+                    });
                 }
-
-                // Send UDP data
-                loop {
-                    match conn.send(&mut out) {
-                        Ok((write_len, send_info)) => {
-                            if let Err(e) = socket.send_to(&out[..write_len], send_info.to) {
-                                eprintln!("[QUIC Background] Socket write failure: {:?}", e);
-                            }
-                        }
-                        Err(quiche::Error::Done) => break,
-                        Err(e) => {
-                            eprintln!("[QUIC Background] QUIC engine compile error: {:?}", e);
-                            break;
-                        }
-                    }
+                Command::Upload {
+                    local_path,
+                    remote_save_path,
+                } => {
+                    pending_uploads.push_back((local_path, remote_save_path));
                 }
-
-                if conn.is_closed() {
-                    println!("[QUIC Background] Connection closed. Exiting thread.");
+                Command::WaitAll(tx) => {
+                    waiters.push(tx);
+                }
+                Command::Close => {
+                    closing = true;
+                    let _ = conn.close(true, 0x0, b"done");
+                    flush_outgoing(&mut conn, &socket, &mut out);
                     break;
                 }
+            }
+        }
 
-                // Receive data
-                match socket.recv_from(&mut buf) {
-                    Ok((len, src)) => {
-                        let recv_info = quiche::RecvInfo {
-                            from: src,
-                            to: socket.local_addr().unwrap(),
-                        };
+        if closing {
+            break;
+        }
 
-                        if let Err(e) = conn.recv(&mut buf[..len], recv_info) {
-                            eprintln!("[QUIC Background] Engine read parse error: {:?}", e);
+        // Dispatch queued uploads once the QUIC handshake has established.
+        if conn.is_established() {
+            while let Some((local_path, remote_save_path)) = pending_uploads.pop_front() {
+                match File::open(&local_path) {
+                    Ok(file) => {
+                        let stream_id = next_stream_id;
+                        let mut payload = Vec::with_capacity(1 + remote_save_path.len());
+                        payload.push(common::CMD_UPLOAD);
+                        payload.extend_from_slice(remote_save_path.as_bytes());
+
+                        match conn.stream_send(stream_id, &payload, false) {
+                            Ok(written) if written == payload.len() => {
+                                next_stream_id += 4;
+                                client_uploads.insert(
+                                    stream_id,
+                                    ClientUpload {
+                                        file,
+                                        buf: vec![0u8; STREAM_CHUNK_SIZE],
+                                        pos: 0,
+                                        len: 0,
+                                        reached_eof: false,
+                                        fin_sent: false,
+                                        is_authorized: false,
+                                        failed: false,
+                                    },
+                                );
+                            }
+                            Err(quiche::Error::StreamLimit) | Err(quiche::Error::Done) => {
+                                pending_uploads.push_front((local_path, remote_save_path));
+                                break;
+                            }
+                            Ok(_) => {
+                                record_error(
+                                    &mut batch_error,
+                                    format!("Partial upload command send for {remote_save_path}"),
+                                );
+                            }
+                            Err(e) => {
+                                record_error(
+                                    &mut batch_error,
+                                    format!("Failed to initiate upload: {e:?}"),
+                                );
+                            }
                         }
                     }
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(e) => {
-                        eprintln!("[QUIC Background] System socket reading error: {:?}", e);
-                        break;
+                        record_error(
+                            &mut batch_error,
+                            format!("Local file error ({}): {e}", local_path.display()),
+                        );
                     }
                 }
+            }
+        }
 
-                // Process received streams
-                if conn.is_established() {
-                    for stream_id in conn.readable() {
-                        let mut chunk_buf = [0; 8192];
+        // Dispatch queued downloads up to parallel_max concurrent QUIC streams.
+        if conn.is_established() {
+            while client_sinks.len() < parallel_max {
+                let Some(req) = pending_downloads.pop_front() else {
+                    break;
+                };
 
-                        if let Ok((read_len, fin)) = conn.stream_recv(stream_id, &mut chunk_buf) {
-                            if read_len > 0 {
-                                if let Some(sink) = client_sinks.get_mut(&stream_id) {
-                                    let mut data_start = 0;
+                let stream_id = next_stream_id;
+                let mut payload = Vec::with_capacity(1 + req.remote_path.len());
+                payload.push(common::CMD_DOWNLOAD);
+                payload.extend_from_slice(req.remote_path.as_bytes());
 
-                                    if !sink.is_initialized {
-                                        let status_flag = chunk_buf[0];
-                                        data_start = 1;
-                                        sink.is_initialized = true;
+                match conn.stream_send(stream_id, &payload, true) {
+                    Ok(written) if written == payload.len() => {
+                        next_stream_id += 4;
+                        client_sinks.insert(
+                            stream_id,
+                            ClientSink {
+                                remote_path: req.remote_path,
+                                local_save_path: req.local_save_path,
+                                state: SinkState::AwaitingHeader,
+                            },
+                        );
+                    }
+                    Err(quiche::Error::StreamLimit) | Err(quiche::Error::Done) => {
+                        pending_downloads.push_front(req);
+                        break;
+                    }
+                    Ok(_) => {
+                        record_error(
+                            &mut batch_error,
+                            format!("Partial command send for {}", req.remote_path),
+                        );
+                    }
+                    Err(e) => {
+                        record_error(
+                            &mut batch_error,
+                            format!("Failed to request {}: {e:?}", req.remote_path),
+                        );
+                    }
+                }
+            }
+        }
 
-                                        if status_flag == common::RES_ERROR {
-                                            let err_msg =
-                                                std::str::from_utf8(&chunk_buf[1..read_len])
-                                                    .unwrap_or("Server Error");
-                                            eprintln!(
-                                                "[Client] Stream {} download failed: {}",
-                                                stream_id, err_msg
+        // Pump active uploads.
+        if conn.is_established() {
+            client_uploads.retain(|&stream_id, transfer| {
+                if transfer.failed {
+                    return false;
+                }
+                if !transfer.is_authorized || transfer.fin_sent {
+                    return true;
+                }
+
+                loop {
+                    if transfer.pos == transfer.len && !transfer.reached_eof {
+                        transfer.pos = 0;
+                        match transfer.file.read(&mut transfer.buf) {
+                            Ok(0) => {
+                                transfer.reached_eof = true;
+                                transfer.len = 0;
+                            }
+                            Ok(n) => transfer.len = n,
+                            Err(e) => {
+                                record_error(
+                                    &mut batch_error,
+                                    format!("Upload read error on stream {stream_id}: {e}"),
+                                );
+                                return false;
+                            }
+                        }
+                    }
+
+                    let remaining = &transfer.buf[transfer.pos..transfer.len];
+                    match conn.stream_send(stream_id, remaining, transfer.reached_eof) {
+                        Ok(written) => {
+                            transfer.pos += written;
+                            if transfer.reached_eof && transfer.pos == transfer.len {
+                                transfer.fin_sent = true;
+                                return true;
+                            }
+                            if written == 0 && !transfer.reached_eof {
+                                return true;
+                            }
+                        }
+                        Err(quiche::Error::Done) => return true,
+                        Err(e) => {
+                            record_error(
+                                &mut batch_error,
+                                format!("Upload send error on stream {stream_id}: {e:?}"),
+                            );
+                            return false;
+                        }
+                    }
+                }
+            });
+        }
+
+        // Flush outgoing QUIC packets.
+        flush_outgoing(&mut conn, &socket, &mut out);
+
+        // Notify waiters once established and all transfers have completed.
+        let all_idle = pending_downloads.is_empty()
+            && pending_uploads.is_empty()
+            && client_sinks.is_empty()
+            && client_uploads.is_empty();
+        if conn.is_established() && all_idle {
+            if !waiters.is_empty() {
+                let outcome = match batch_error.take() {
+                    Some(err) => Err(err),
+                    None => Ok(()),
+                };
+                for tx in waiters.drain(..) {
+                    let _ = tx.send(outcome.clone());
+                }
+            }
+        }
+
+        if conn.is_closed() {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err("QUIC connection closed during handshake".to_string()));
+            }
+            let incomplete = !conn.is_established() || !all_idle;
+            let err_msg = batch_error.take().unwrap_or_else(|| {
+                if incomplete {
+                    "QUIC connection closed before all transfers completed".to_string()
+                } else {
+                    "QUIC connection closed".to_string()
+                }
+            });
+            for tx in waiters.drain(..) {
+                let _ = tx.send(if incomplete { Err(err_msg.clone()) } else { Ok(()) });
+            }
+            break;
+        }
+
+        // Wait for incoming UDP packet or QUIC timer expiration.
+        let conn_timeout = conn.timeout();
+        if conn_timeout == Some(Duration::ZERO) {
+            conn.on_timeout();
+            continue;
+        }
+
+        let poll_cap = if interactive {
+            INTERACTIVE_POLL_CAP
+        } else if all_idle && conn.is_established() {
+            BATCH_IDLE_POLL_CAP
+        } else {
+            BATCH_ACTIVE_POLL_CAP
+        };
+
+        let wait_timeout = match conn_timeout {
+            Some(t) => t.min(poll_cap).max(MIN_SOCKET_TIMEOUT),
+            None => poll_cap,
+        };
+
+        socket
+            .set_nonblocking(false)
+            .expect("Failed to set socket blocking");
+        socket
+            .set_read_timeout(Some(wait_timeout))
+            .expect("Failed to set socket read timeout");
+
+        match socket.recv_from(&mut buf) {
+            Ok((len, src)) => {
+                let recv_info = quiche::RecvInfo {
+                    from: src,
+                    to: local_addr,
+                };
+                if let Err(e) = conn.recv(&mut buf[..len], recv_info) {
+                    eprintln!("[Client] QUIC recv error: {:?}", e);
+                }
+            }
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {
+            }
+            Err(e) => {
+                record_error(&mut batch_error, format!("Socket read error: {e}"));
+                break;
+            }
+        }
+
+        // Drain all remaining queued UDP packets in non-blocking mode.
+        socket
+            .set_nonblocking(true)
+            .expect("Failed to make socket nonblocking");
+        loop {
+            match socket.recv_from(&mut buf) {
+                Ok((len, src)) => {
+                    let recv_info = quiche::RecvInfo {
+                        from: src,
+                        to: local_addr,
+                    };
+                    if let Err(e) = conn.recv(&mut buf[..len], recv_info) {
+                        eprintln!("[Client] QUIC recv error: {:?}", e);
+                    }
+                }
+                Err(ref e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        || e.kind() == io::ErrorKind::TimedOut =>
+                {
+                    break;
+                }
+                Err(e) => {
+                    record_error(&mut batch_error, format!("Socket read error: {e}"));
+                    break;
+                }
+            }
+        }
+
+        // Fire QUIC timer if expired.
+        if conn.timeout() == Some(Duration::ZERO) {
+            conn.on_timeout();
+        }
+
+        // Drain all readable streams.
+        if conn.is_established() {
+            let readable_streams: Vec<u64> = conn.readable().collect();
+            for stream_id in readable_streams {
+                loop {
+                    match conn.stream_recv(stream_id, &mut chunk_buf) {
+                        Ok((read_len, fin)) => {
+                            if let Some(sink) = client_sinks.get_mut(&stream_id) {
+                                let mut remove_sink = false;
+                                if read_len > 0 {
+                                    let data = &chunk_buf[..read_len];
+                                    match &mut sink.state {
+                                        SinkState::AwaitingHeader => {
+                                            let status = data[0];
+                                            let rest = &data[1..];
+                                            if status == common::RES_DOWNLOAD_START {
+                                                match OpenOptions::new()
+                                                    .create(true)
+                                                    .write(true)
+                                                    .truncate(true)
+                                                    .open(&sink.local_save_path)
+                                                {
+                                                    Ok(file) => {
+                                                        let mut writer = BufWriter::with_capacity(
+                                                            256 * 1024,
+                                                            file,
+                                                        );
+                                                        if !rest.is_empty() {
+                                                            if let Err(e) = writer.write_all(rest) {
+                                                                record_error(
+                                                                    &mut batch_error,
+                                                                    format!(
+                                                                        "Failed writing {}: {e}",
+                                                                        sink.local_save_path
+                                                                            .display()
+                                                                    ),
+                                                                );
+                                                                remove_sink = true;
+                                                            }
+                                                        }
+                                                        sink.state = SinkState::Receiving(writer);
+                                                    }
+                                                    Err(e) => {
+                                                        record_error(
+                                                            &mut batch_error,
+                                                            format!(
+                                                                "Failed creating {}: {e}",
+                                                                sink.local_save_path.display()
+                                                            ),
+                                                        );
+                                                        remove_sink = true;
+                                                    }
+                                                }
+                                            } else {
+                                                let mut err_bytes = Vec::new();
+                                                if status == common::RES_ERROR {
+                                                    err_bytes.extend_from_slice(rest);
+                                                } else {
+                                                    err_bytes.extend_from_slice(
+                                                        format!(
+                                                            "Unexpected status byte: 0x{status:02x}"
+                                                        )
+                                                        .as_bytes(),
+                                                    );
+                                                }
+                                                sink.state = SinkState::ReceivingError(err_bytes);
+                                            }
+                                        }
+                                        SinkState::Receiving(writer) => {
+                                            if let Err(e) = writer.write_all(data) {
+                                                record_error(
+                                                    &mut batch_error,
+                                                    format!(
+                                                        "Failed writing {}: {e}",
+                                                        sink.local_save_path.display()
+                                                    ),
+                                                );
+                                                remove_sink = true;
+                                            }
+                                        }
+                                        SinkState::ReceivingError(err_bytes) => {
+                                            err_bytes.extend_from_slice(data);
+                                        }
+                                    }
+                                }
+
+                                if fin {
+                                    match &mut sink.state {
+                                        SinkState::Receiving(writer) => {
+                                            if let Err(e) = writer.flush() {
+                                                record_error(
+                                                    &mut batch_error,
+                                                    format!(
+                                                        "Failed flushing {}: {e}",
+                                                        sink.local_save_path.display()
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                        SinkState::ReceivingError(err_bytes) => {
+                                            let msg = String::from_utf8_lossy(err_bytes);
+                                            record_error(
+                                                &mut batch_error,
+                                                format!(
+                                                    "Download failed for {}: {}",
+                                                    sink.remote_path, msg
+                                                ),
                                             );
-                                            client_sinks.remove(&stream_id);
-                                            continue;
                                         }
-                                        println!(
-                                            "[Client] Stream {} download verified active by server.",
-                                            stream_id
-                                        );
+                                        SinkState::AwaitingHeader => {
+                                            record_error(
+                                                &mut batch_error,
+                                                format!(
+                                                    "Empty response from server for {}",
+                                                    sink.remote_path
+                                                ),
+                                            );
+                                        }
                                     }
+                                    remove_sink = true;
+                                }
 
-                                    if read_len > data_start {
-                                        sink.file_writer
-                                            .write_all(&chunk_buf[data_start..read_len])
-                                            .unwrap();
-                                    }
-                                } else if let Some(upload) = client_uploads.get_mut(&stream_id) {
-                                    if !upload.is_authorized && read_len > 0 {
-                                        match chunk_buf[0] {
-                                            common::RES_UPLOAD_START => {
-                                                println!(
-                                                    "[Client] Server approved upload on stream {}. Streaming chunks...",
-                                                    stream_id
-                                                );
-                                                upload.is_authorized = true;
-                                            }
-                                            common::RES_ERROR => {
-                                                let msg =
-                                                    std::str::from_utf8(&chunk_buf[1..read_len])
-                                                        .unwrap_or("Denied");
-                                                eprintln!(
-                                                    "[Client] Server rejected upload target: {}",
-                                                    msg
-                                                );
-                                                upload.failed = true;
-                                            }
-                                            _ => {}
+                                if remove_sink {
+                                    client_sinks.remove(&stream_id);
+                                }
+                            } else if let Some(upload) = client_uploads.get_mut(&stream_id) {
+                                if !upload.is_authorized && read_len > 0 {
+                                    match chunk_buf[0] {
+                                        common::RES_UPLOAD_START => {
+                                            upload.is_authorized = true;
                                         }
+                                        common::RES_ERROR => {
+                                            let msg = std::str::from_utf8(&chunk_buf[1..read_len])
+                                                .unwrap_or("Denied");
+                                            record_error(
+                                                &mut batch_error,
+                                                format!("Server rejected upload: {msg}"),
+                                            );
+                                            upload.failed = true;
+                                        }
+                                        _ => {}
                                     }
+                                }
+                                if fin {
+                                    client_uploads.remove(&stream_id);
                                 }
                             }
 
                             if fin {
-                                println!(
-                                    "[Client] Stream {} finished pipeline execution.",
-                                    stream_id
-                                );
-                                client_sinks.remove(&stream_id);
+                                break;
                             }
+                        }
+                        Err(quiche::Error::Done) => break,
+                        Err(e) => {
+                            record_error(
+                                &mut batch_error,
+                                format!("Stream {stream_id} recv error: {e:?}"),
+                            );
+                            client_sinks.remove(&stream_id);
+                            client_uploads.remove(&stream_id);
+                            break;
                         }
                     }
                 }
-
-                client_uploads.retain(|&stream_id, transfer| {
-                    if transfer.failed {
-                        return false;
-                    }
-
-                    if transfer.is_authorized {
-                        if transfer.pos == transfer.len && !transfer.reached_eof {
-                            transfer.pos = 0;
-                            match transfer.file.read(&mut transfer.buf) {
-                                Ok(0) => {
-                                    transfer.reached_eof = true;
-                                    transfer.len = 0;
-                                }
-                                Ok(n) => transfer.len = n,
-                                Err(_) => return false,
-                            }
-                        }
-
-                        if transfer.len > transfer.pos || transfer.reached_eof {
-                            let remaining = &transfer.buf[transfer.pos..transfer.len];
-                            match conn.stream_send(stream_id, remaining, transfer.reached_eof) {
-                                Ok(written) => {
-                                    transfer.pos += written;
-                                    if transfer.reached_eof && transfer.pos == transfer.len {
-                                        println!(
-                                            "[Client] Upload on stream {} successfully delivered!",
-                                            stream_id
-                                        );
-                                        return false;
-                                    }
-                                }
-                                Err(quiche::Error::Done) => {}
-                                Err(_) => return false,
-                            }
-                        }
-                    }
-                    true
-                });
-
-                thread::sleep(Duration::from_millis(2));
-            }
-        });
-
-        self.sender = Some(tx);
-    }
-
-    /// Download a single file from the active server connection.
-    fn get(&mut self, args: &[String]) {
-        if args.len() != 1 {
-            eprintln!("Usage: get <file>");
-            return;
-        }
-
-        let Some(ref mut sender) = self.sender else {
-            eprintln!("Start a connection with open <url> before calling get");
-            return;
-        };
-
-        let file_path = args[0].clone();
-
-        println!("Downloading file {file_path}...");
-        match sender.send(Command::Download {
-            remote_path: file_path,
-            local_save_path: "result.dat".to_string(),
-        }) {
-            Ok(_) => (),
-            Err(err) => eprintln!("Failed to queue download {err}"),
-        }
-    }
-
-    /// Download multiple files from the active server connection.
-    fn mget(&mut self, args: &[String]) {
-        if args.len() == 0 {
-            eprintln!("Usage: mget <file1> ... <fileX>");
-            return;
-        }
-
-        let Some(ref mut sender) = self.sender else {
-            eprintln!("Start a connection with open <url> before calling mget");
-            return;
-        };
-
-        println!("Downloading files {args:?}...");
-
-        for (i, file_path) in args.iter().enumerate() {
-            match sender.send(Command::Download {
-                remote_path: file_path.clone(),
-                local_save_path: format!("result{i}.dat"),
-            }) {
-                Ok(_) => (),
-                Err(err) => eprintln!("Failed to queue download {err}"),
             }
         }
     }
+}
 
-    /// Upload a single file to the active server connection
-    fn put(&mut self, args: &[String]) {
-        if args.len() != 1 {
-            eprintln!("Usage: put <file>");
-            return;
+fn flush_outgoing(conn: &mut quiche::Connection, socket: &UdpSocket, out: &mut [u8]) {
+    loop {
+        match conn.send(out) {
+            Ok((write_len, send_info)) => {
+                if let Err(e) = socket.send_to(&out[..write_len], send_info.to) {
+                    if e.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    eprintln!("[Client] Socket write failure: {:?}", e);
+                }
+            }
+            Err(quiche::Error::Done) => break,
+            Err(e) => {
+                eprintln!("[Client] QUIC send error: {:?}", e);
+                conn.close(false, 0x1, b"fail").ok();
+                break;
+            }
         }
+    }
+}
 
-        let Some(ref mut sender) = self.sender else {
-            eprintln!("Start a connection with open <url> before calling put");
-            return;
-        };
-
-        let file_path = args[0].clone();
-
-        println!("Uploading file {file_path}...");
-        match sender.send(Command::Upload {
-            remote_save_path: "result.dat".to_string(),
-            local_path: file_path,
-        }) {
-            Ok(_) => (),
-            Err(err) => eprintln!("Failed to queue download {err}"),
-        }
+fn record_error(slot: &mut Option<String>, msg: String) {
+    eprintln!("[Client] {msg}");
+    if slot.is_none() {
+        *slot = Some(msg);
     }
 }
