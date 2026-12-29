@@ -1,0 +1,10 @@
+target/
+.git/
+assets/
+benchmarks/download-files/
+benchmarks/upload-files/
+benchmarks/tests/results*.csv
+benchmarks/tests/__pycache__/
+*.crt
+*.key
+src/rust_out

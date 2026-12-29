@@ -1,0 +1,87 @@
+name: ft-benchmarks
+
+services:
+  ftp-server:
+    build:
+      context: ./tools/ftp/server
+    volumes:
+      - ./download-files:/home/benchmark/files
+    cap_add:
+      - NET_ADMIN
+  ftp-client:
+    build:
+      context: ./tools/ftp/client
+    cap_add:
+      - NET_ADMIN
+  http2-server:
+    build:
+      context: ./tools/http2/server
+    volumes:
+      - ./download-files:/var/www/html/files
+    cap_add:
+      - NET_ADMIN
+  http2-client:
+    build:
+      context: ./tools/http2/client
+    cap_add:
+      - NET_ADMIN
+  http3-server:
+    build:
+      context: ./tools/http3/server
+    volumes:
+      - ./download-files:/var/www/html/files
+    cap_add:
+      - NET_ADMIN
+  http3-client:
+    build:
+      context: ./tools/http3/client
+    cap_add:
+      - NET_ADMIN
+  sftp-server:
+    build:
+      context: ./tools/sftp/server
+    volumes:
+      - ./download-files:/home/benchmark/files
+      - sftp-keys:/sftp-keys
+    cap_add:
+      - NET_ADMIN
+  sftp-client:
+    build:
+      context: ./tools/sftp/client
+    depends_on:
+      - sftp-server
+    volumes:
+      - sftp-keys:/root/.ssh/keys:ro
+    cap_add:
+      - NET_ADMIN
+  uftp-server:
+    build:
+      context: ./tools/uftp/server
+    volumes:
+      - ./download-files:/files
+    cap_add:
+      - NET_ADMIN
+  uftp-client:
+    build:
+      context: ./tools/uftp/client
+    cap_add:
+      - NET_ADMIN
+  qftp-server:
+    build:
+      context: ..
+      dockerfile: benchmarks/tools/qftp/Dockerfile
+      target: server
+    volumes:
+      - ./download-files:/files
+    cap_add:
+      - NET_ADMIN
+  qftp-client:
+    build:
+      context: ..
+      dockerfile: benchmarks/tools/qftp/Dockerfile
+      target: client
+    cap_add:
+      - NET_ADMIN
+
+volumes:
+  sftp-keys:

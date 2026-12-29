@@ -1,0 +1,7 @@
+Host sftp-server
+    User benchmark
+    IdentityFile /root/.ssh/keys/id_ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking no
+    UserKnownHostsFile /dev/null
+    LogLevel ERROR
